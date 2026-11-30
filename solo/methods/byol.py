@@ -321,42 +321,42 @@ class BYOL(BaseMomentumMethod):
         out.update({"z": z})
         return out
 
-
     # =====================================================================
     # training_step
     # =====================================================================
     def training_step(self, batch, batch_idx: int) -> torch.Tensor:
-        """Training step for BYOL with information-theoretic diagnostics.
+        """BYOL training step with the diagnostics used in the paper.
 
-        Every step (cheap):     entropies (h_teacher tracks Lemma 1's conclusion), alignments,
-                                cross-prediction, uniformity, Assumption 2 on the TSD eta
-                                (RV vs permutation null; eta pairs buffered for R^2).
-        Every diag_every steps: Assumption 1 accuracy (rel. error of the first-order EMA step,
-                                averaged over both views), noise floor, robustness check on the
-                                exact teacher increment Delta, held-out R^2 on ~10k-sample buffers.
-        Every gauss_every steps: per-coordinate Gaussianity tests.
+        Every step (cheap):      entropies, alignments, cross-prediction, uniformity
+                                 (MI dynamics, Sec. 4 / 6).
+        Every diag_every steps:  drift-matrix decomposition of the teacher step (Sec. 5):
+                                 Delta = E[Delta] + M (Z - mu) + xi,  M = Cov(Delta, Z) Sigma^{-1}.
+                                 Logs tr M (no squeeze iff >= 0), log|det(I+M)|, squeeze/stretch
+                                 rates, and the exact covariance identity as a sanity check.
+
+        Set `self.predictor_free = True` to train BYOL without predictor (Prop. 2 runs).
         """
         out = super().training_step(batch, batch_idx)
         class_loss = out["loss"]
         Z = out["z"]
         P = out["p"]
         Z_momentum = out["momentum_z"]
+        predictor_free = getattr(self, "predictor_free", False)
 
         # ------- BYOL loss -------
         neg_cos_sim = 0
         for v1 in range(self.num_large_crops):
             for v2 in np.delete(range(self.num_crops), v1):
-                # neg_cos_sim += byol_loss_func(P[v2], Z_momentum[v1])
-                neg_cos_sim += byol_loss_func(Z[v2], Z_momentum[v1])
+                online = Z[v2] if predictor_free else P[v2]
+                neg_cos_sim += byol_loss_func(online, Z_momentum[v1])
 
         metrics = {"train_neg_cos_sim": neg_cos_sim}
 
         # =================================================================
-        # EVERY STEP: cheap diagnostics
+        # EVERY STEP: cheap diagnostics (MI dynamics)
         # =================================================================
         # autocast OFF: otherwise matmuls / cdist silently run in fp16 despite .float()
         with torch.no_grad(), torch.amp.autocast("cuda", enabled=False), full_fp32():
-            # l2-normalized representations, cast to fp32 for stable statistics
             z0 = F.normalize(Z[0].float(), dim=-1)  # student, view 1
             z1 = F.normalize(Z[1].float(), dim=-1)  # student, view 2
             zm0 = F.normalize(Z_momentum[0].float(), dim=-1)  # teacher, view 1
@@ -364,7 +364,7 @@ class BYOL(BaseMomentumMethod):
             p0 = F.normalize(P[0].float(), dim=-1)  # predictor, view 1
             p1 = F.normalize(P[1].float(), dim=-1)  # predictor, view 2
 
-            # ---- L_bound components (Sec. 4 / 6) ----
+            # entropies (KDE)
             metrics["h_teacher"] = (kde_entropy(zm0) + kde_entropy(zm1)) / 2
             metrics["h_student"] = (kde_entropy(z0) + kde_entropy(z1)) / 2
             metrics["h_predictor"] = (kde_entropy(p0) + kde_entropy(p1)) / 2
@@ -374,9 +374,10 @@ class BYOL(BaseMomentumMethod):
             metrics["student_alignment"] = (z0 - z1).pow(2).sum(1).mean() / 2
             metrics["predictor_alignment"] = (p0 - p1).pow(2).sum(1).mean() / 2
 
-            # TS cross-prediction MSE (= BYOL loss up to constants)
+            # teacher-student cross-prediction MSE (= BYOL loss up to constants)
             metrics["cross_prediction_mse"] = (
-                                                      (zm1 - p0).pow(2).sum(1).mean() + (zm0 - p1).pow(2).sum(1).mean()
+                                                      (zm1 - p0).pow(2).sum(1).mean() + (zm0 - p1).pow(2).sum(
+                                                  1).mean()
                                               ) / 2
 
             # uniformity (entropy surrogate)
@@ -384,37 +385,21 @@ class BYOL(BaseMomentumMethod):
             metrics["train_teacher_uniformity"] = (uniform_loss_func(zm0) + uniform_loss_func(zm1)) / 2
             metrics["train_predictor_uniformity"] = (uniform_loss_func(p0) + uniform_loss_func(p1)) / 2
 
-            # ---- Assumption 2: tangential TSD eta vs teacher (linear signature) ----
-            eta = tangential_tsd(z0, zm0)
-            perm = torch.randperm(eta.shape[0], device=eta.device)
-            metrics["eta_rv"] = rv_coefficient(eta, zm0)
-            metrics["eta_rv_null"] = rv_coefficient(eta[perm], zm0)  # independence baseline
-            push_buffer(self, "_eta_buffer", zm0, eta)
-
-        # ---- Section 6.1 (Prop. 3): EMA-induced change of the BYOL loss ----
-        # loss change <= -2c * alignment + c^2 * mean||eta||^2  (student & predictor fixed)
-        # pairing as in the BYOL loss: teacher on view v  <->  prediction from the other view
-        c = 1.0 - 0.99
-        eta1 = tangential_tsd(z1, zm1)  # TSD on view 2 (eta = view 1)
-        align = ((eta * p1).sum(1).mean() + (eta1 * p0).sum(1).mean()) / 2
-        eta_sq = ((eta ** 2).sum(1).mean() + (eta1 ** 2).sum(1).mean()) / 2
-        metrics["prop3_alignment"] = align  # first-order term: want > 0
-        metrics["prop3_cost"] = c / 2 * eta_sq  # condition: alignment >= cost
-        metrics["prop3_bound"] = -2 * c * align + c ** 2 * eta_sq  # want <= 0
-
         # =================================================================
-        # EVERY N STEPS: expensive diagnostics (forwards through network copies)
+        # EVERY N STEPS: teacher-step diagnostics (forwards through network copies)
         # =================================================================
         diag_every = getattr(self, "diag_every", 20)
         if batch_idx % diag_every == 0:
             with torch.no_grad(), torch.amp.autocast("cuda", enabled=False), full_fp32():
-                tau = 0.99  # EMA coefficient (fixed in our runs)
+                # actual EMA coefficient (solo-learn schedules tau, e.g. 0.99 -> 0.999)
+                updater = getattr(self, "momentum_updater", None)
+                tau = float(getattr(updater, "cur_tau", 0.99))
                 c = 1.0 - tau
+                metrics["tau_current"] = tau
 
                 # All diagnostic forwards run on COPIES of the networks, so the live student's
                 # BatchNorm buffers (saved by autograd for the backward pass) are never modified.
-                #   t = 1 -> copy of the teacher,  t = 0 -> copy of the student,
-                #   t = tau -> next teacher (tau * teacher + (1 - tau) * student)
+                #   t = 1 -> teacher,  t = 0 -> student,  t = tau -> next teacher
                 def forward_copy(t, X):
                     bb = interpolate_network(self.backbone, self.momentum_backbone, t)
                     prj = interpolate_network(self.projector, self.momentum_projector, t)
@@ -422,80 +407,129 @@ class BYOL(BaseMomentumMethod):
                     del bb, prj
                     return z
 
-                step_sizes, abs_errs, rel_errs, actual_changes = [], [], [], []
+                drift_z, drift_d, step_sizes, rel_errs = [], [], [], []
                 for v in range(2):  # both views; each view is a separate crop
-                    X_crop = batch[1][v].float()  # same crop for all three forwards
+                    X_crop = batch[1][v].float()  # same crop for all forwards
                     zt = forward_copy(1.0, X_crop)  # teacher
                     zs = forward_copy(0.0, X_crop)  # student
                     z_next = forward_copy(tau, X_crop)  # actual next teacher
+                    delta = z_next - zt  # FULL teacher step (not tangential)
 
-                    # ---- Prop. 3 check: actual EMA-induced loss change (exact, renormalized) ----
-                    p_other = (p1 if v == 0 else p0)                # prediction from the other view
-                    actual = ((z_next - p_other) ** 2).sum(1).mean() - ((zt - p_other) ** 2).sum(1).mean()
-                    actual_changes.append(actual)
+                    drift_z.append(zt)
+                    drift_d.append(delta)
+                    push_buffer(self, "_drift_buffer", zt, delta)
 
-                    if v == 0:
-                        # numerical noise floor: a second teacher copy must give identical outputs
-                        metrics["a1_noise_floor"] = torch.norm(
-                            forward_copy(1.0, X_crop) - zt, dim=1).mean()
-
-                    # ---- Assumption 1: first-order EMA step, Z_next ~ normalize(Z + c * eta) ----
-                    eta_v = tangential_tsd(zs, zt)
+                    # first-order EMA picture (Delta ~ c * eta), reported for honesty
+                    eta_v = zs - (zs * zt).sum(-1, keepdim=True) * zt
                     z_pred = F.normalize(zt + c * eta_v, dim=-1)
-                    step = torch.norm(z_next - zt, dim=1).mean()  # how far the teacher moves
-                    err = torch.norm(z_next - z_pred, dim=1).mean()
+                    step = torch.norm(delta, dim=1).mean()
                     step_sizes.append(step)
-                    abs_errs.append(err)
-                    rel_errs.append(err / (step + 1e-12))
+                    rel_errs.append(torch.norm(z_next - z_pred, dim=1).mean() / (step + 1e-12))
 
-                    # ---- Robustness: exact teacher increment Delta (no interpolation formula) ----
-                    delta = z_next - zt
-                    delta = delta - (delta * zt).sum(-1, keepdim=True) * zt  # tangential part
-                    push_buffer(self, "_delta_buffer", zt, delta)
-                    if v == 0:
-                        perm = torch.randperm(delta.shape[0], device=delta.device)
-                        metrics["a2_rv"] = rv_coefficient(delta, zt)
-                        metrics["a2_rv_null"] = rv_coefficient(delta[perm], zt)
-
-                # Assumption 1 accuracy, averaged over the two views (errors averaged, not reps)
                 metrics["a1_step_size"] = torch.stack(step_sizes).mean()
-                metrics["a1_abs_err"] = torch.stack(abs_errs).mean()
                 metrics["a1_rel_err"] = torch.stack(rel_errs).mean()  # ~0 good, ~1 useless
-                metrics["prop3_actual_change"] = torch.stack(actual_changes).mean()
 
-                # held-out linear R^2 on rolling buffers (~10k samples, needs n >> d)
-                r2 = buffer_r2(self, "_eta_buffer")
-                if r2 is not None:
-                    metrics["eta_r2"] = r2  # Assumption 2: teacher -> TSD eta
-                r2 = buffer_r2(self, "_delta_buffer")
-                if r2 is not None:
-                    metrics["a2_r2"] = r2  # robustness: teacher -> increment Delta
+                # (a) exact covariance identity on the current step (consistent teacher state)
+                for k, val in drift_stats(torch.cat(drift_z), torch.cat(drift_d)).items():
+                    metrics[f"drift_batch_{k}"] = val
 
-        if batch_idx % getattr(self, "gauss_every", 100) == 0:
-            with torch.no_grad():
-                # ---- Gaussianity (Sec. 8.1), per-coordinate AD / DP tests (Betser et al.) ----
-                from scipy.stats import anderson, normaltest
-
-                for name, tensor in [("student", z0), ("teacher", zm0)]:
-                    t_np = tensor.cpu().numpy()
-                    n_samples, d_dim = t_np.shape
-                    ad_stats, dp_pvals = [], []
-                    for j in range(d_dim):
-                        col = t_np[:, j]
-                        col_std = (col - col.mean()) / (col.std() + 1e-10)
-                        ad_stats.append(anderson(col_std, dist="norm").statistic)
-                        if n_samples >= 20:
-                            dp_pvals.append(normaltest(col)[1])
-                    ad_stats = np.array(ad_stats)
-                    metrics[f"{name}_coord_ad_frac_gaussian"] = float((ad_stats < 0.752).mean())
-                    metrics[f"{name}_coord_ad_avg"] = float(ad_stats.mean())
-                    if dp_pvals:
-                        dp_pvals = np.array(dp_pvals)
-                        metrics[f"{name}_coord_dp_frac_gaussian"] = float((dp_pvals > 0.05).mean())
-                        metrics[f"{name}_coord_dp_avg_pval"] = float(dp_pvals.mean())
+                # (b) stable estimate of the drift matrix M on the rolling ~10k buffer
+                buf = getattr(self, "_drift_buffer", [])
+                n_buf = sum(b[0].shape[0] for b in buf)
+                if n_buf >= 0.9 * getattr(self, "r2_samples", 10240):
+                    s = drift_stats(torch.cat([b[0] for b in buf]), torch.cat([b[1] for b in buf]))
+                    metrics["trM"] = s["trM"]
+                    metrics["trM_over_c"] = s["trM"] / c  # comparable across tau values
+                    metrics["logdetA"] = s["logdetA"]
+                    metrics["squeeze"] = s["squeeze"]
+                    metrics["stretch"] = s["stretch"]
 
         self.log_dict(metrics, on_epoch=True, sync_dist=False)
         return neg_cos_sim + class_loss
+
+# =====================================================================
+# Module-level helpers (define once, outside the class)
+# =====================================================================
+import copy
+import math
+from contextlib import contextmanager
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+@contextmanager
+def full_fp32():
+    """Disable TF32 (on by default for convolutions on A100/H100) during diagnostics only."""
+    old = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = old
+
+def kde_entropy(z, sigma=1.0):
+    """KDE (resubstitution) entropy estimate on l2-normalized representations.
+    H(Z) ~ -1/N sum_i log( 1/(N-1) sum_{j != i} exp(-||z_i - z_j||^2 / (2 sigma^2)) )
+    """
+    z = z.float()
+    dists_sq = torch.cdist(z, z, p=2).pow(2)
+    B = z.shape[0]
+    mask = ~torch.eye(B, dtype=torch.bool, device=z.device)
+    log_density = torch.logsumexp(
+        -dists_sq[mask].view(B, B - 1) / (2 * sigma ** 2), dim=1
+    ) - math.log(B - 1)
+    return -log_density.mean()
+
+def drift_stats(z, delta, ridge=1e-3):
+    """Drift-matrix decomposition of the teacher step.
+    z: (n, d) teacher outputs, delta: (n, d) FULL step z_next - z (same inputs and crops).
+    Delta = E[Delta] + M (Z - mu) + xi,  M = Cov(Delta, Z) Sigma^{-1},  Cov(xi, Z) = 0.
+    """
+    z, delta = z.double(), delta.double()
+    n, d = z.shape
+    I = torch.eye(d, dtype=z.dtype, device=z.device)
+    zc, dc = z - z.mean(0), delta - delta.mean(0)
+    Sigma = zc.T @ zc / (n - 1)
+    C = dc.T @ zc / (n - 1)  # Cov(Delta, Z)
+    covD = dc.T @ dc / (n - 1)  # Cov(Delta)
+    lam = ridge * torch.trace(Sigma) / d
+    Sigma_r = Sigma + lam * I  # ridge for a stable inverse
+    M = torch.linalg.solve(Sigma_r, C.T).T  # C Sigma^{-1}
+    ev = torch.linalg.eigvalsh((M + M.T) / 2)  # stretch (+) / squeeze (-) rates
+    Sigma_next = Sigma + C + C.T + covD  # exact: Cov(Z + Delta)
+    return {
+        "trM": torch.trace(M).item(),  # >= 0 means no squeeze
+        "logdetA": torch.linalg.slogdet(I + M)[1].item(),  # volume change from the drift
+        "squeeze": ev.clamp(max=0).sum().item(),  # total squeezing (<= 0)
+        "stretch": ev.clamp(min=0).sum().item(),  # total stretching (>= 0)
+        "dlogdet": (torch.logdet(Sigma_next + lam * I) - torch.logdet(Sigma_r)).item(),
+        "dvar": torch.trace(Sigma_next - Sigma).item(),  # actual change of total spread
+        "dvar_cross": (2 * torch.trace(C)).item(),  # part due to drift (can be < 0)
+        "dvar_noise": torch.trace(covD).item(),  # part due to innovation (>= 0)
+    }
+
+def push_buffer(module, name, z, v, max_samples=None):
+    """Append (teacher, vector) pairs to a rolling buffer stored on the module."""
+    if max_samples is None:
+        max_samples = getattr(module, "r2_samples", 10240)
+    if not hasattr(module, name):
+        setattr(module, name, [])
+    buf = getattr(module, name)
+    buf.append((z.detach().float(), v.detach().float()))
+    while sum(b[0].shape[0] for b in buf) > max_samples:
+        buf.pop(0)
+
+@torch.no_grad()
+def interpolate_network(online_net: torch.nn.Module, momentum_net: torch.nn.Module, tau: float):
+    """Returns a new network with parameters tau * momentum_net + (1 - tau) * online_net."""
+    interpolated_net = copy.deepcopy(momentum_net)
+    for p_interp, p_mom, p_online in zip(interpolated_net.parameters(),
+                                         momentum_net.parameters(),
+                                         online_net.parameters()):
+        p_interp.data = tau * p_mom.data + (1 - tau) * p_online.data
+    return interpolated_net
 
 
 
@@ -519,6 +553,33 @@ def full_fp32():
         yield
     finally:
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = old
+
+def drift_stats(z, delta, ridge=1e-3):
+    """Drift-matrix decomposition of the teacher step.
+    z: (n,d) teacher outputs, delta: (n,d) FULL step z_next - z (same inputs/crops).
+    Delta = E[Delta] + M (Z - mu) + xi,  M = Cov(Delta, Z) Sigma^{-1},  Cov(xi, Z) = 0."""
+    z, delta = z.double(), delta.double()
+    n, d = z.shape
+    I = torch.eye(d, dtype=z.dtype, device=z.device)
+    zc, dc = z - z.mean(0), delta - delta.mean(0)
+    Sigma = zc.T @ zc / (n - 1)
+    C = dc.T @ zc / (n - 1)                                  # Cov(Delta, Z)
+    covD = dc.T @ dc / (n - 1)                               # Cov(Delta)
+    Sigma_r = Sigma + ridge * torch.trace(Sigma) / d * I     # ridge for a stable inverse
+    M = torch.linalg.solve(Sigma_r, C.T).T                   # C Sigma^{-1}
+    ev = torch.linalg.eigvalsh((M + M.T) / 2)                # stretch (+) / squeeze (-) rates
+    Sigma_next = Sigma + C + C.T + covD                      # exact identity: Cov(Z + Delta)
+    return {
+        "trM":        torch.trace(M).item(),                 # main quantity: >= 0 means no squeeze
+        "logdetA":    torch.linalg.slogdet(I + M)[1].item(), # volume change from the drift
+        "squeeze":    ev.clamp(max=0).sum().item(),          # total squeezing (<= 0)
+        "stretch":    ev.clamp(min=0).sum().item(),          # total stretching (>= 0)
+        "dlogdet":    (torch.logdet(Sigma_next + ridge * torch.trace(Sigma) / d * I)
+                       - torch.logdet(Sigma_r)).item(),      # actual change of 2*H_G
+        "dvar":       torch.trace(Sigma_next - Sigma).item(),# actual change of total spread
+        "dvar_cross": (2 * torch.trace(C)).item(),           # part due to drift (can be < 0)
+        "dvar_noise": torch.trace(covD).item(),              # part due to innovation (>= 0)
+    }
 
 def kde_entropy(z, sigma=1.0):
     """KDE (resubstitution) entropy estimate on l2-normalized representations.
