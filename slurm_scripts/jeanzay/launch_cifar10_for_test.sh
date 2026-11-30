@@ -1,6 +1,6 @@
 #!/bin/bash
 
-#SBATCH --job-name byol
+#SBATCH --job-name byol_c10
 #SBATCH --time=00-19:59:00
 #SBATCH --nodes=1
 #SBATCH --cpus-per-task=8
@@ -8,7 +8,7 @@
 #SBATCH --gpus-per-node=1
 #SBATCH --constraint a100
 #SBATCH --account haj@a100
-#SBATCH --output byol_cifar100.txt
+#SBATCH --output byol_cifar10.txt
 
 module purge # purge modules inherited by default
 conda deactivate # deactivate environments inherited by default
