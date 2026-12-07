@@ -343,7 +343,8 @@ class BYOL(BaseMomentumMethod):
         neg_cos_sim = 0
         for v1 in range(self.num_large_crops):
             for v2 in np.delete(range(self.num_crops), v1):
-                neg_cos_sim += byol_loss_func(P[v2], Z_momentum[v1])
+                # neg_cos_sim += byol_loss_func(P[v2], Z_momentum[v1])
+                neg_cos_sim += byol_loss_func(Z[v2], Z_momentum[v1])
         metrics = {"train_neg_cos_sim": neg_cos_sim}
 
         # actual EMA coefficient (solo-learn may schedule it, e.g. 0.99 -> 0.999)
