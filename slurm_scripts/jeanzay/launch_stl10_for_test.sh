@@ -1,6 +1,6 @@
 #!/bin/bash
 
-#SBATCH --job-name byol
+#SBATCH --job-name robyol-stl
 #SBATCH --time=00-19:59:00
 #SBATCH --nodes=1
 #SBATCH --cpus-per-task=8
@@ -8,11 +8,11 @@
 #SBATCH --gpus-per-node=1
 #SBATCH --constraint a100
 #SBATCH --account haj@a100
-#SBATCH --output byol_stl.txt
+#SBATCH --output robyol_stl.txt
 
 module purge # purge modules inherited by default
 conda deactivate # deactivate environments inherited by default
 module load miniforge/24.9.0
 conda activate py39
 export WANDB_MODE=offline
-srun python3 main_pretrain.py --config-path scripts/pretrain/stl/ --config-name byol.yaml
+srun python3 main_pretrain.py --config-path scripts/pretrain/stl/ --config-name robyol.yaml

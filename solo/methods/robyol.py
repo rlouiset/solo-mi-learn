@@ -202,246 +202,234 @@ class RoBYOL(BaseMomentumMethod):
                                       F.normalize(Z[v2], dim=-1))
                 au_loss += u_Z + a_Z
 
-        # ------- diagnostics (no grad) -------
-        with torch.no_grad():
+        metrics = {"train_neg_cos_sim": neg_cos_sim, "au_loss": au_loss}
 
-            # L2-normalized representations (on the hypersphere)
-            z0 = F.normalize(Z[0], dim=-1)  # student, view 1
-            z1 = F.normalize(Z[1], dim=-1)  # student, view 2
-            zm0 = F.normalize(Z_momentum[0], dim=-1)  # teacher, view 1
-            zm1 = F.normalize(Z_momentum[1], dim=-1)  # teacher, view 2
-            p0 = F.normalize(P[0], dim=-1)  # predictor(student), view 1
-            p1 = F.normalize(P[1], dim=-1)  # predictor(student), view 2
+        # actual EMA coefficient (solo-learn may schedule it, e.g. 0.99 -> 0.999)
+        updater = getattr(self, "momentum_updater", None)
+        tau = float(getattr(updater, "cur_tau", 0.99))
+        c = 1.0 - tau
+        metrics["tau"] = tau
 
-            # Raw projector outputs (pre-normalization, for reference checks)
-            z0_raw = Z[0]
-            zm0_raw = Z_momentum[0]
-            zm1_raw = Z_momentum[1]
+        # =================================================================
+        # EVERY STEP: cheap diagnostics
+        # =================================================================
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=False), full_fp32():
+            z0 = F.normalize(Z[0].float(), dim=-1)  # student, view 1
+            z1 = F.normalize(Z[1].float(), dim=-1)  # student, view 2
+            zm0 = F.normalize(Z_momentum[0].float(), dim=-1)  # teacher, view 1
+            zm1 = F.normalize(Z_momentum[1].float(), dim=-1)  # teacher, view 2
+            p0 = F.normalize(P[0].float(), dim=-1)  # predictor, view 1
+            p1 = F.normalize(P[1].float(), dim=-1)  # predictor, view 2
 
-            d = z0.shape[1]
+            # ---- L_bound components (Sec. 4 / 6) ----
+            metrics["h_teacher"] = (kde_entropy(zm0) + kde_entropy(zm1)) / 2
+            metrics["h_student"] = (kde_entropy(z0) + kde_entropy(z1)) / 2
+            metrics["h_predictor"] = (kde_entropy(p0) + kde_entropy(p1)) / 2
+            metrics["teacher_alignment"] = (zm0 - zm1).pow(2).sum(1).mean() / 2
+            metrics["student_alignment"] = (z0 - z1).pow(2).sum(1).mean() / 2
+            metrics["predictor_alignment"] = (p0 - p1).pow(2).sum(1).mean() / 2
+            metrics["cross_prediction_mse"] = (
+                                                      (zm1 - p0).pow(2).sum(1).mean() + (zm0 - p1).pow(2).sum(
+                                                  1).mean()) / 2
+            metrics["train_student_uniformity"] = (uniform_loss_func(z0) + uniform_loss_func(z1)) / 2
+            metrics["train_teacher_uniformity"] = (uniform_loss_func(zm0) + uniform_loss_func(zm1)) / 2
+            metrics["train_predictor_uniformity"] = (uniform_loss_func(p0) + uniform_loss_func(p1)) / 2
 
-            # =============================================
-            # SECTION 3.1: L_bound = TS Cross-Prediction + H(Z_theta)
-            # =============================================
+            # ---- Lemma 1: tangent TSD of the live student, buffered for R^2 and the trace terms ----
+            eta = tangential_tsd(z0, zm0)
+            push_buffer(self, "_eta_buffer", zm0, eta)
 
-            # KDE entropy estimator
-            def kde_entropy(z, sigma=1.0):
-                """KDE entropy estimator on normalized representations."""
-                dists_sq = torch.cdist(z, z, p=2).pow(2)
-                B = z.shape[0]
-                mask = ~torch.eye(B, dtype=torch.bool, device=z.device)
-                log_density = torch.logsumexp(
-                    -dists_sq[mask].view(B, B - 1) / (2 * sigma ** 2), dim=1
-                ) - math.log(B - 1)
-                return -log_density.mean()
+        # =================================================================
+        # EVERY N STEPS: expensive diagnostics (forwards through network copies)
+        # =================================================================
+        if batch_idx % getattr(self, "diag_every", 20) == 0:
+            with torch.no_grad(), torch.amp.autocast("cuda", enabled=False), full_fp32():
 
-            # Marginal entropies
-            h_teacher = (kde_entropy(zm0) + kde_entropy(zm1)) / 2
-            h_student = (kde_entropy(z0) + kde_entropy(z1)) / 2
-            h_predictor = (kde_entropy(p0) + kde_entropy(p1)) / 2
+                # Diagnostic forwards run on COPIES, so the live student's BatchNorm buffers
+                # (saved by autograd for the backward pass) are never modified.
+                #   t = 1 -> teacher,  t = 0 -> student,  t = tau -> actual next teacher
+                def forward_copy(t, X):
+                    bb = interpolate_network(self.backbone, self.momentum_backbone, t)
+                    prj = interpolate_network(self.projector, self.momentum_projector, t)
+                    z = F.normalize(prj(bb(X)), dim=-1)
+                    del bb, prj
+                    return z
 
-            # Alignment = H(Z|X) proxy
-            teacher_alignment = (zm0 - zm1).pow(2).sum(dim=1).mean() / 2
-            student_alignment = (z0 - z1).pow(2).sum(dim=1).mean() / 2
+                zts, etas, znexts, step_sizes, abs_errs, rel_errs = [], [], [], [], [], []
+                for v in range(2):  # both views, same crop for all forwards
+                    X_crop = batch[1][v].float()
+                    zt = forward_copy(1.0, X_crop)  # teacher
+                    zs = forward_copy(0.0, X_crop)  # student
+                    z_next = forward_copy(tau, X_crop)  # actual next teacher
+                    eta_v = tangential_tsd(zs, zt)
 
-            # Cross-prediction MSE (= BYOL loss up to constant)
-            cross_prediction_mse = ((zm1 - p0).pow(2).sum(dim=1).mean() +
-                                    (zm0 - p1).pow(2).sum(dim=1).mean()) / 2
+                    if v == 0:  # numerical noise floor: a second teacher copy must agree
+                        metrics["a1_noise_floor"] = torch.norm(forward_copy(1.0, X_crop) - zt, dim=1).mean()
 
-            # Teacher self-prediction MSE
-            teacher_self_prediction_mse = (zm0 - zm1).pow(2).sum(dim=1).mean() / 2
+                    # ---- Assumption 1: Z_next ~ normalize(Z + c * eta) (Fig. 13) ----
+                    z_pred = F.normalize(zt + c * eta_v, dim=-1)
+                    step = torch.norm(z_next - zt, dim=1).mean()
+                    err = torch.norm(z_next - z_pred, dim=1).mean()
+                    step_sizes.append(step);
+                    abs_errs.append(err);
+                    rel_errs.append(err / (step + 1e-12))
+                    zts.append(zt);
+                    etas.append(eta_v);
+                    znexts.append(z_next)
 
-            # Uniformity-based entropy (backward compat)
-            student_uniformity = (uniform_loss_func(z0) + uniform_loss_func(z1)) / 2
-            teacher_uniformity = (uniform_loss_func(zm0) + uniform_loss_func(zm1)) / 2
+                metrics["a1_step_size"] = torch.stack(step_sizes).mean()
+                metrics["a1_abs_err"] = torch.stack(abs_errs).mean()
+                metrics["a1_rel_err"] = torch.stack(rel_errs).mean()  # ~0 good, ~1 useless
 
-            # =============================================
-            # SECTION 4.1: Assumption 2 (marginal innovation independence)
-            # =============================================
-            innovation_v1 = z0 - zm0
-            rho_innovation_teacher = estimate_rho_isotropic(
-                innovation_v1, zm0)
-            rho_innovation_teacher_raw = estimate_rho_isotropic(
-                z0_raw - zm0_raw, zm0_raw)
+                # ---- Lemma 1 on the exact EMA step, same teacher state (both views pooled) ----
+                zt, eta_v, z_next = torch.cat(zts), torch.cat(etas), torch.cat(znexts)
+                var_t, _, trcov = tsd_stats(zt, eta_v)
+                var_next = (z_next - z_next.mean(0)).pow(2).sum(1).mean()
+                metrics["dvar_actual"] = var_next - var_t  # exact change of tr Var(Z_theta)
+                metrics["dvar_first_order"] = 2 * c * trcov  # Lemma 1 prediction
 
-            # =============================================
-            # SECTION 5.1: Assumption 3 (conditional innovation independence)
-            # =============================================
-            rho_innovation_teacher_cond = abs(estimate_rho_isotropic(
-                innovation_v1, zm1))
-            rho_innovation_teacher_cond_raw = abs(estimate_rho_isotropic(
-                z0_raw - zm0_raw, zm1_raw))
+                # ---- Lemma 1 quantities and held-out R^2 on the ~10k buffer (Fig. 5) ----
+                buf = getattr(self, "_eta_buffer", [])
+                if sum(b[0].shape[0] for b in buf) >= 0.9 * getattr(self, "r2_samples", 10240):
+                    zb = torch.cat([b[0] for b in buf]);
+                    eb = torch.cat([b[1] for b in buf])
+                    var_t, var_eta, trcov = tsd_stats(zb, eb)
+                    r2 = linear_r2(zb, eb)  # variance-weighted, held-out
+                    metrics["eta_r2"] = r2  # linear predictability of the TSD
+                    metrics["var_teacher"] = var_t  # tr Var(Z_theta) = 1 - ||E Z||^2
+                    metrics["var_eta"] = var_eta  # tr Var(eta), size of innovations
+                    metrics["tr_cov_eta_teacher"] = trcov  # sign: expansion (+) / contraction (-)
+                    metrics["dvar_bound"] = -2 * c * torch.sqrt(r2.clamp(min=0) * var_eta * var_t)
 
-        metrics = {
-            # Section 3.1: L_bound components
-            "train_neg_cos_sim": neg_cos_sim,
-            "train_au_loss": au_loss,
-            "h_teacher": h_teacher,
-            "h_student": h_student,
-            "h_predictor": h_predictor,
-            "teacher_alignment": teacher_alignment,
-            "student_alignment": student_alignment,
-            "cross_prediction_mse": cross_prediction_mse,
-            "teacher_self_prediction_mse": teacher_self_prediction_mse,
-            "train_student_uniformity": student_uniformity,
-            "train_teacher_uniformity": teacher_uniformity,
-            # Section 4.1: Assumption 2 (marginal innovation independence)
-            "rho_innovation_teacher": rho_innovation_teacher,
-            "rho_innovation_teacher_raw": rho_innovation_teacher_raw,
-            # Section 5.1: Assumption 3 (conditional innovation independence)
-            "rho_innovation_teacher_cond": rho_innovation_teacher_cond,
-            "rho_innovation_teacher_cond_raw": rho_innovation_teacher_cond_raw,
-        }
-
-        # =============================================
-        # EXPENSIVE DIAGNOSTICS (every N steps)
-        # =============================================
-        if batch_idx % 100 == 0:
+        # =================================================================
+        # EVERY gauss_every STEPS: Gaussianity (Sec. 8.1)
+        # =================================================================
+        if batch_idx % getattr(self, "gauss_every", 100) == 0:
             with torch.no_grad():
-
-                # =============================================
-                # SECTION 4.1: Assumption 1 (linear interpolation)
-                # + SECTION 4.2: Lemma 2 (entropy non-decrease)
-                # =============================================
-                with torch.cuda.amp.autocast(enabled=False):
-                    interpolated_backbone = interpolate_network(
-                        self.backbone, self.momentum_backbone, 0.99)
-                    interpolated_projector = interpolate_network(
-                        self.projector, self.momentum_projector, 0.99)
-
-                    X_crop = batch[1][0].float()
-                    feats_interp = interpolated_backbone(X_crop)
-                    Z_interp_raw = interpolated_projector(feats_interp)
-                    z_interp = F.normalize(Z_interp_raw, dim=-1)
-
-                # Interpolation check
-                Z_weighted_norm = 0.99 * zm0 + (1 - 0.99) * z0
-                interpolation_check_norm = torch.norm(
-                    z_interp - Z_weighted_norm, dim=1).mean()
-
-                Z_weighted_raw = 0.99 * zm0_raw + (1 - 0.99) * z0_raw
-                interpolation_check_raw = torch.norm(
-                    Z_interp_raw - Z_weighted_raw, dim=1).mean()
-
-                # Lemma 2: H(Z_theta^{t+1}) >= H(Z_theta^t)
-                h_teacher_next = kde_entropy(z_interp)
-
-                metrics["interpolation_check_norm"] = interpolation_check_norm
-                metrics["interpolation_check_raw"] = interpolation_check_raw
-                metrics["h_teacher_next"] = h_teacher_next
-
-                # =============================================
-                # SECTION 5.2: Lemma (innovation covariance structure)
-                # =============================================
-                z0_c = (z0 - z0.mean(dim=0, keepdim=True)).float()
-                zm0_c = (zm0 - zm0.mean(dim=0, keepdim=True)).float()
-                n = z0.shape[0]
-
-                Sigma_phi = (z0_c.T @ z0_c) / (n - 1)
-                Sigma_theta = (zm0_c.T @ zm0_c) / (n - 1)
-                Sigma_phi_theta = (z0_c.T @ zm0_c) / (n - 1)
-
-                # (i) cross-covariance = teacher covariance
-                cross_cov_error = torch.norm(
-                    Sigma_phi_theta - Sigma_theta, 'fro'
-                ) / (torch.norm(Sigma_theta, 'fro') + 1e-10)
-                metrics["cross_cov_equals_teacher_cov"] = cross_cov_error.item()
-
-                # (iii) Sigma_phi - Sigma_theta PSD check
-                innovation_cov = Sigma_phi - Sigma_theta
-                innovation_cov = 0.5 * (innovation_cov + innovation_cov.T)
-                eigvals = torch.linalg.eigvalsh(innovation_cov.float())
-
-                metrics["innovation_cov_min_eigval"] = eigvals.min().item()
-                metrics["innovation_cov_psd_frac"] = (
-                        eigvals >= -1e-6).float().mean().item()
-
-                # Conditional covariance checks
-                diff_teacher = ((zm0 - zm1) / math.sqrt(2)).float()
-                diff_teacher_c = diff_teacher - diff_teacher.mean(dim=0, keepdim=True)
-                Sigma_theta_X = (diff_teacher_c.T @ diff_teacher_c) / (n - 1)
-
-                diff_student = ((z0 - z1) / math.sqrt(2)).float()
-                diff_student_c = diff_student - diff_student.mean(dim=0, keepdim=True)
-                Sigma_phi_X = (diff_student_c.T @ diff_student_c) / (n - 1)
-
-                Sigma_phi_theta_X = (diff_student_c.T @ diff_teacher_c) / (n - 1)
-
-                cond_cross_cov_error = torch.norm(
-                    Sigma_phi_theta_X - Sigma_theta_X, 'fro'
-                ) / (torch.norm(Sigma_theta_X, 'fro') + 1e-10)
-                metrics["cond_cross_cov_equals_teacher_cond_cov"] = (
-                    cond_cross_cov_error.item())
-
-                cond_innovation_cov = Sigma_phi_X - Sigma_theta_X
-                cond_innovation_cov = 0.5 * (
-                        cond_innovation_cov + cond_innovation_cov.T)
-                cond_eigvals = torch.linalg.eigvalsh(cond_innovation_cov.float())
-
-                metrics["cond_innovation_cov_min_eigval"] = (
-                    cond_eigvals.min().item())
-                metrics["cond_innovation_cov_psd_frac"] = (
-                        cond_eigvals >= -1e-6).float().mean().item()
-
-                # =============================================
-                # SECTION 5.1: Assumption 4 (Gaussianity)
-                # =============================================
                 from scipy.stats import anderson, normaltest
-
                 for name, tensor in [("student", z0), ("teacher", zm0)]:
-                    t_np = tensor.detach().cpu().numpy()
+                    t_np = tensor.cpu().numpy()
                     n_samples, d_dim = t_np.shape
-
-                    ad_stats = []
-                    dp_pvals = []
-
+                    ad_stats, dp_pvals = [], []
                     for j in range(d_dim):
                         col = t_np[:, j]
                         col_std = (col - col.mean()) / (col.std() + 1e-10)
-
-                        ad_result = anderson(col_std, dist='norm')
-                        ad_stats.append(ad_result.statistic)
-
+                        ad_stats.append(anderson(col_std, dist="norm").statistic)
                         if n_samples >= 20:
-                            _, dp_pval = normaltest(col)
-                            dp_pvals.append(dp_pval)
-
+                            dp_pvals.append(normaltest(col)[1])
                     ad_stats = np.array(ad_stats)
-                    metrics[f"{name}_coord_ad_frac_gaussian"] = float(
-                        (ad_stats < 0.752).mean())
+                    metrics[f"{name}_coord_ad_frac_gaussian"] = float((ad_stats < 0.752).mean())
                     metrics[f"{name}_coord_ad_avg"] = float(ad_stats.mean())
-
-                    if len(dp_pvals) > 0:
+                    if dp_pvals:
                         dp_pvals = np.array(dp_pvals)
-                        metrics[f"{name}_coord_dp_frac_gaussian"] = float(
-                            (dp_pvals > 0.05).mean())
-                        metrics[f"{name}_coord_dp_avg_pval"] = float(
-                            dp_pvals.mean())
+                        metrics[f"{name}_coord_dp_frac_gaussian"] = float((dp_pvals > 0.05).mean())
+                        metrics[f"{name}_coord_dp_avg_pval"] = float(dp_pvals.mean())
 
         self.log_dict(metrics, on_epoch=True, sync_dist=False)
 
         return neg_cos_sim + self.au_scale_loss * au_loss + class_loss
 
-def estimate_rho_isotropic(X, Y, unbiased=True):
-    # X, Y: tensors of shape [B, d]
-    B, d = X.shape
-    dd = float(B - 1) if unbiased else float(B)
+# =====================================================================
+# Module-level helpers (define once, outside the class)
+# =====================================================================
+import math
+from contextlib import contextmanager
 
-    x_mean = X.mean(dim=0, keepdim=True)    # [1, d]
-    y_mean = Y.mean(dim=0, keepdim=True)
+import numpy as np
+import torch
+import torch.nn.functional as F
 
-    Xc = X - x_mean      # [B, d]
-    Yc = Y - y_mean
+@contextmanager
+def full_fp32():
+    """Disable TF32 (on by default for convolutions on A100/H100) during diagnostics only."""
+    old = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = old
 
-    # trace of cross-covariance (sum over elementwise products)
-    tr_Sxy = (Xc * Yc).sum() / dd   # scalar
+def kde_entropy(z, sigma=1.0):
+    """KDE (resubstitution) entropy estimate on l2-normalized representations.
+    H(Z) ~ -1/N sum_i log( 1/(N-1) sum_{j != i} exp(-||z_i - z_j||^2 / (2 sigma^2)) )
+    """
+    z = z.float()
+    dists_sq = torch.cdist(z, z, p=2).pow(2)
+    B = z.shape[0]
+    mask = ~torch.eye(B, dtype=torch.bool, device=z.device)
+    log_density = torch.logsumexp(
+        -dists_sq[mask].view(B, B - 1) / (2 * sigma ** 2), dim=1
+    ) - math.log(B - 1)
+    return -log_density.mean()
 
-    # per-dimension marginal variances (averaged across dims)
-    sigma_x2 = (Xc.pow(2).sum() / dd) / d
-    sigma_y2 = (Yc.pow(2).sum() / dd) / d
+def tangential_tsd(z_student, z_teacher):
+    """Tangential teacher-student difference: part of the student orthogonal to the teacher.
+    eta = Z_phi - <Z_phi, Z_theta> Z_theta   (both inputs l2-normalized)
+    """
+    return z_student - (z_student * z_teacher).sum(-1, keepdim=True) * z_teacher
 
-    rho_hat = tr_Sxy / (d * torch.sqrt(sigma_x2 * sigma_y2))
-    return rho_hat.item()
+def tsd_stats(z, eta):
+    """Quantities of Lemma 1 on l2-normalized teachers z and tangent TSDs eta (both N x d).
+
+    var_teacher : tr Var(Z_theta)            = 1 - ||E Z_theta||^2 on the sphere
+    var_eta     : tr Var(eta)                (size of the student innovations)
+    tr_cov      : tr Cov(eta, Z_theta)       = -<E eta, E Z_theta>   (since <eta_i, z_i> = 0)
+                  > 0 expansion, = 0 preserved, < 0 contraction (first order)
+    """
+    z, eta = z.float(), eta.float()
+    mz, me = z.mean(0), eta.mean(0)
+    var_teacher = (z - mz).pow(2).sum(1).mean()
+    var_eta = (eta - me).pow(2).sum(1).mean()
+    tr_cov = (eta * z).sum(1).mean() - (me * mz).sum()  # = -(me * mz).sum() up to float error
+    return var_teacher, var_eta, tr_cov
+
+def linear_r2(x, y, alpha=1e-3):
+    """Held-out fraction of y's variance explained by a linear (ridge) map of x.
+    ~0 (or slightly negative): no linear dependence;  1: y is exactly linear in x.
+    Needs n >> d (use ~10k samples for d = 256): random 50/50 train/test split."""
+    x, y = x.float(), y.float()
+    idx = torch.randperm(x.shape[0], device=x.device)
+    x, y = x[idx], y[idx]
+    n = x.shape[0] // 2
+    xtr, xte, ytr, yte = x[:n], x[n:], y[:n], y[n:]
+    mx, my = xtr.mean(0), ytr.mean(0)
+    Xc, Yc = xtr - mx, ytr - my
+    G = Xc.T @ Xc
+    lam = alpha * torch.trace(G) / x.shape[1]
+    eye = torch.eye(x.shape[1], device=x.device, dtype=x.dtype)
+    W = torch.linalg.solve(G + lam * eye, Xc.T @ Yc)
+    pred = (xte - mx) @ W + my
+    return 1 - ((yte - pred) ** 2).sum() / (((yte - yte.mean(0)) ** 2).sum() + 1e-12)
+
+def push_buffer(module, name, z, v, max_samples=None):
+    """Append (teacher, vector) pairs to a rolling buffer stored on the module."""
+    if max_samples is None:
+        max_samples = getattr(module, "r2_samples", 10240)
+    if not hasattr(module, name):
+        setattr(module, name, [])
+    buf = getattr(module, name)
+    buf.append((z.detach().float(), v.detach().float()))
+    while sum(b[0].shape[0] for b in buf) > max_samples:
+        buf.pop(0)
+
+def buffer_r2(module, name):
+    """Held-out linear R^2 (teacher -> vector) on a rolling buffer, once it is ~full."""
+    buf = getattr(module, name, [])
+    if not buf:
+        return None
+    z = torch.cat([b[0] for b in buf])
+    v = torch.cat([b[1] for b in buf])
+    if z.shape[0] < 0.9 * getattr(module, "r2_samples", 10240):
+        return None
+    return linear_r2(z, v)
+
+def rv_coefficient(x, y):
+    """RV coefficient in [0, 1]; 0 iff all cross-covariances between x and y vanish."""
+    x, y = x.float(), y.float()
+    xc, yc = x - x.mean(0), y - y.mean(0)
+    Cxy, Cxx, Cyy = xc.T @ yc, xc.T @ xc, yc.T @ yc
+    return (Cxy * Cxy).sum() / torch.sqrt((Cxx * Cxx).sum() * (Cyy * Cyy).sum() + 1e-12)
 
 @torch.no_grad()
 def interpolate_network(online_net: torch.nn.Module, momentum_net: torch.nn.Module, tau: float):
@@ -455,4 +443,5 @@ def interpolate_network(online_net: torch.nn.Module, momentum_net: torch.nn.Modu
                                          online_net.parameters()):
         p_interp.data = tau * p_mom.data + (1 - tau) * p_online.data
     return interpolated_net
+
 
