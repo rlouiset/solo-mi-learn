@@ -25,8 +25,8 @@ momentum:
   final_tau: 0.99 # 1
 data:
   dataset: stl10
-  train_path: "./datasets"
-  val_path: "./datasets"
+  train_path: "/lustre/fswork/projects/rech/haj/uik24xv/local/stl10"
+  val_path: "/lustre/fswork/projects/rech/haj/uik24xv/local/stl10"
   format: "image_folder"
   num_workers: 4
 optimizer:

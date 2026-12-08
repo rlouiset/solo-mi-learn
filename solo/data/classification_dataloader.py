@@ -318,7 +318,7 @@ def prepare_datasets(
         train_dataset = STL10(
             train_data_path,
             split="train",
-            download=True,
+            download=download,
             transform=T_train,
         )
         val_dataset = STL10(
